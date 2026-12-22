@@ -243,6 +243,51 @@ let isReady  = false;
 let qrString = null;
 let currentPairingCode = null;
 let badSessionRetries = 0;  // prevent infinite badSession loops
+let badSessionRetries = 0;  // prevent infinite badSession/loggedOut loops
+let reconnectTimer = null;  // prevent duplicate overlapping reconnects
+let isConnecting = false;
+let sockGeneration = 0;
+let hasAttemptedSessionRestore = false;
+
+function cancelReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect(delayMs) {
+  cancelReconnect();
+  console.log(`🔄 Reconnecting in ${delayMs / 1000}s...\n`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delayMs);
+}
+
+function cleanupSocket() {
+  sockGeneration++;
+  if (sock) {
+    const oldSock = sock;
+    sock = null;
+    try {
+      oldSock.ev.removeAllListeners();
+      oldSock.end(undefined);
+    } catch (_) { /* ignore close errors */ }
+  }
+}
+
+function createGetMessage() {
+  return async (key) => {
+    if (store && key?.remoteJid) {
+      const msg = store.loadMessage(key.remoteJid, key.id);
+      if (msg && Boolean(msg.key?.fromMe) === Boolean(key.fromMe)) {
+        return msg.message || undefined;
+      }
+    }
+    return undefined;
+  };
+}
 
 const labelsStore = {};   // labelId → { id, name, color }
 const chatLabels  = {};   // jid     → Set<labelId>
@@ -309,12 +354,16 @@ async function resetSession() {
     } catch (_) {}
     sock = null;
   }
+  cancelReconnect();
+  cleanupSocket();
   isReady = false;
   qrString = null;
   currentPairingCode = null;
   badSessionRetries = 0;
+  hasAttemptedSessionRestore = true;
   clearAuthSession();
   setTimeout(() => connect(), 800);
+  scheduleReconnect(800);
 }
 
 /**
@@ -341,6 +390,14 @@ async function requestPairingCode(phone) {
   logEvent(`📱 Pairing code requested for +${normalizedPhone}. Preparing fresh connection...`, 'info');
 
   // ── Step 1: Clear old auth credentials ──────────────────────────────────────
+  // ── Step 1: Cancel pending reconnects, close old socket, clear old auth ─────
+  cancelReconnect();
+  cleanupSocket();
+  isReady = false;
+  qrString = null;
+  currentPairingCode = null;
+  badSessionRetries = 0;
+  hasAttemptedSessionRestore = true;
   clearAuthSession();
 
   // ── Step 2: Close the existing socket ───────────────────────────────────────
@@ -357,11 +414,13 @@ async function requestPairingCode(phone) {
   }
 
   // ── Step 3: Create a fresh socket with clean auth state ─────────────────────
+  // ── Step 2: Create a fresh socket with clean auth state ─────────────────────
   // CRITICAL for pairing code:
   //   - browser: Browsers.macOS('Chrome')  (validated browser signature)
   await loadBaileys();
   const { state: freshState, saveCreds: freshSaveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
+  const myGen = ++sockGeneration;
 
   const freshSock = makeWASocket({
     version,
@@ -384,11 +443,14 @@ async function requestPairingCode(phone) {
       }
       return undefined;
     },
+    getMessage: createGetMessage(),
   });
 
+  sock = freshSock;
   freshSock.ev.on('creds.update', freshSaveCreds);
 
   // ── Step 4: Wait for the socket to connect ──────────────────────────────────
+  // ── Step 3: Wait for the socket to connect ──────────────────────────────────
   // Wait for the QR event (= socket is connected to WhatsApp servers),
   // then add a 5-second delay to let the connection stabilize before
   // requesting the pairing code. This prevents 428 Precondition errors.
@@ -396,6 +458,12 @@ async function requestPairingCode(phone) {
     const timeout = setTimeout(() => {
       reject(new Error('Timed out waiting for WhatsApp connection. Please try again.'));
     }, 25000);
+  try {
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        freshSock.ev.off('connection.update', onInitUpdate);
+        reject(new Error('Timed out waiting for WhatsApp connection. Please try again.'));
+      }, 25000);
 
     freshSock.ev.on('connection.update', (update) => {
       const { qr: gotQR, connection } = update;
@@ -408,18 +476,40 @@ async function requestPairingCode(phone) {
         clearTimeout(timeout);
         reject(new Error('Connection closed before pairing could be initiated.'));
       }
+      const onInitUpdate = (update) => {
+        const { qr: gotQR, connection } = update;
+        if (gotQR) {
+          clearTimeout(timeout);
+          freshSock.ev.off('connection.update', onInitUpdate);
+          console.log('[Pairing] Socket connected. Waiting 5s for connection to stabilize...');
+          resolve();
+        } else if (connection === 'close') {
+          clearTimeout(timeout);
+          freshSock.ev.off('connection.update', onInitUpdate);
+          reject(new Error('Connection closed before pairing could be initiated.'));
+        }
+      };
+
+      freshSock.ev.on('connection.update', onInitUpdate);
     });
   });
 
   // ── Step 4b: Critical delay — let the WebSocket fully stabilize ─────────────
   await new Promise(r => setTimeout(r, 5000));
+    // ── Step 3b: Critical delay — let the WebSocket fully stabilize ───────────
+    await new Promise(r => setTimeout(r, 5000));
 
   // ── Step 5: Request the pairing code on the fresh, unregistered socket ──────
   console.log(`[Pairing] Requesting pairing code for: ${normalizedPhone}`);
   console.log(`[Pairing] creds.registered = ${freshState.creds.registered}, creds.me = ${JSON.stringify(freshState.creds.me)}`);
+    // ── Step 4: Request the pairing code on the fresh, unregistered socket ────
+    console.log(`[Pairing] Requesting pairing code for: ${normalizedPhone}`);
+    console.log(`[Pairing] creds.registered = ${freshState.creds.registered}, creds.me = ${JSON.stringify(freshState.creds.me)}`);
 
   const rawCode = await freshSock.requestPairingCode(normalizedPhone);
   const formattedCode = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode;
+    const rawCode = await freshSock.requestPairingCode(normalizedPhone);
+    const formattedCode = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode;
 
   // Store the pairing state
   currentPairingCode = {
@@ -428,20 +518,46 @@ async function requestPairingCode(phone) {
     phone: normalizedPhone,
     timestamp: Date.now()
   };
+    // Store the pairing state
+    currentPairingCode = {
+      code: rawCode,
+      formattedCode: formattedCode,
+      phone: normalizedPhone,
+      timestamp: Date.now()
+    };
 
   // ── Replace the module-level sock with the fresh one ────────────────────────
   // When the user enters the code on their phone and it succeeds, the
   // connection.update event on freshSock will fire with connection='open'.
   // We need this socket to become the main bot socket.
   sock = freshSock;
+    // Bind full bot event handlers (messages, labels, store, connection lifecycle)
+    // so the bot works identically whether linked by QR code or pairing code.
+    bindSocketEventHandlers(freshSock, myGen);
 
   // Re-bind the connection lifecycle handler so the bot works after linking
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
+    logEvent(`🔢 Pairing Code generated: ${formattedCode} for +${normalizedPhone}`, 'info');
+    console.log(`\n╔══════════════════════════════════════════╗`);
+    console.log(`║  📱 WhatsApp Pairing Code: ${formattedCode.padEnd(14, ' ')}║`);
+    console.log(`║  Phone: +${normalizedPhone.padEnd(30, ' ')}║`);
+    console.log(`║  Go to Linked Devices → Link with        ║`);
+    console.log(`║  phone number instead → enter this code   ║`);
+    console.log(`╚══════════════════════════════════════════╝\n`);
 
     if (qr) {
       qrString = qr;
       isReady = false;
+    return currentPairingCode;
+  } catch (err) {
+    if (sock === freshSock) {
+      cleanupSocket();
+    } else {
+      try {
+        freshSock.ev.removeAllListeners();
+        freshSock.end(undefined);
+      } catch (_) {}
     }
 
     if (connection === 'open') {
@@ -481,6 +597,9 @@ async function requestPairingCode(phone) {
   console.log(`╚══════════════════════════════════════════╝\n`);
 
   return currentPairingCode;
+    currentPairingCode = null;
+    throw err;
+  }
 }
 
 const getStatus = () => ({ connected: isReady, hasQR: !!qrString, qr: qrString, pairingCode: currentPairingCode });
@@ -771,6 +890,9 @@ async function connect() {
     await db.init();
   } catch (err) {
     console.error('⚠️ [DB] Database initialization failed. Using local JSON fallback:', err.message);
+  if (isConnecting) {
+    console.log('ℹ️  Connection attempt already in progress — skipping duplicate connect().');
+    return;
   }
   // Initialize complaints manager
   await complaintsManager.init({
@@ -785,6 +907,8 @@ async function connect() {
     sendReminderAdminAlert: (phone, name, reminderCount, text, originalMsg) =>
       sendReminderAdminAlert(sock, phone, name, reminderCount, text, originalMsg)
   });
+  cancelReconnect();
+  isConnecting = true;
 
   // Pre-populate dynamic MOH numbers from cache
   try {
@@ -793,17 +917,54 @@ async function connect() {
       const phone = c.phone || c.senderPhone;
       if (phone) {
         dynamicMOHNumbers.add(phone.replace(/\D/g, ''));
+    // Only restore WA_SESSION_B64 once on cold boot when no local creds exist.
+    // Restoring on every reconnect would overwrite fresh keys with stale env credentials.
+    if (!hasAttemptedSessionRestore) {
+      hasAttemptedSessionRestore = true;
+      if (!fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+        restoreSession();
       }
     }
   } catch (_) {}
 
   // Close existing socket instance cleanly before creating a new one
   if (sock) {
+    loadLabelCache();
+    loadChatLabelsCache();
+
+    // Initialize persistent database and load complaints
     try {
       sock.ev.removeAllListeners('connection.update');
       sock.ev.removeAllListeners('creds.update');
       sock.ev.removeAllListeners('messages.upsert');
       sock.end(undefined);
+      await db.init();
+    } catch (err) {
+      console.error('⚠️ [DB] Database initialization failed. Using local JSON fallback:', err.message);
+    }
+    // Initialize complaints manager
+    await complaintsManager.init({
+      db,
+      geminiService,
+      logEvent,
+      isReady: () => isReady,
+      getChatHistory,
+      triggerAdminAlert: (text, originalMsg) => triggerAdminAlert(sock, text, originalMsg),
+      sendAdminAlertWithCounter: (phone, name, counter, text, shouldIncludeCounter, originalMsg) =>
+        sendAdminAlertWithCounter(sock, phone, name, counter, text, shouldIncludeCounter, originalMsg),
+      sendReminderAdminAlert: (phone, name, reminderCount, text, originalMsg) =>
+        sendReminderAdminAlert(sock, phone, name, reminderCount, text, originalMsg)
+    });
+
+    // Pre-populate dynamic MOH numbers from cache
+    try {
+      const list = complaintsManager.loadComplaintsCache();
+      for (const c of list) {
+        const phone = c.phone || c.senderPhone;
+        if (phone) {
+          dynamicMOHNumbers.add(phone.replace(/\D/g, ''));
+        }
+      }
     } catch (_) {}
     sock = null;
   }
@@ -823,8 +984,13 @@ async function connect() {
   const isReg = !!state.creds?.registered;
   const meId = state.creds?.me?.id || 'none';
   console.log(`📋 [Auth] creds.me=${hasMe} (${meId}), registered=${isReg}`);
+    // Close existing socket instance cleanly before creating a new one
+    cleanupSocket();
 
   const { version }          = await fetchLatestBaileysVersion();
+    // AUTH_DIR is defined at module level (near requestPairingCode)
+    await loadBaileys();
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
   sock = makeWASocket({
     version,
@@ -849,9 +1015,55 @@ async function connect() {
     },
     qrTimeout:             300000, // Wait up to 5 minutes for QR scan
   });
+    // NOTE: After a QR scan, creds.me is set but registered remains false until
+    // the second handshake completes. Do NOT clear or modify auth state here —
+    // let Baileys handle the authentication lifecycle naturally.
+    // The badSession/loggedOut handlers in connection.update will wipe truly
+    // corrupted sessions automatically.
 
   sock.ev.on('creds.update', saveCreds);
   store.bind(sock.ev);
+    // Debug: log auth state so we can see what Baileys is working with
+    const hasMe = !!state.creds?.me;
+    const isReg = !!state.creds?.registered;
+    const meId = state.creds?.me?.id || 'none';
+    console.log(`📋 [Auth] creds.me=${hasMe} (${meId}), registered=${isReg}`);
+
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    console.log(`📦 [Baileys] Using WA v${version.join('.')} (isLatest=${isLatest})`);
+
+    const myGen = ++sockGeneration;
+    sock = makeWASocket({
+      version,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
+      },
+      logger: pino({ level: 'silent' }),
+      browser: Browsers.macOS('Chrome'),
+      connectTimeoutMs:      30000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs:   25000,
+      markOnlineOnConnect:   false,
+      syncFullHistory:       false,
+      generateHighQualityLinkPreview: false,
+      getMessage: createGetMessage(),
+      qrTimeout:             300000, // Wait up to 5 minutes for QR scan
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+    bindSocketEventHandlers(sock, myGen);
+  } catch (err) {
+    console.error('❌ Failed to initialize WhatsApp connection:', err.message);
+    logEvent(`❌ Failed to initialize WhatsApp connection: ${err.message}`, 'error');
+    scheduleReconnect(5000);
+  } finally {
+    isConnecting = false;
+  }
+}
+
+function bindSocketEventHandlers(activeSock, myGen) {
+  store.bind(activeSock.ev);
 
   // Persist store to disk on key events (message upsert, history sync, chats sync)
   const saveStore = () => { try { store.writeToFile(STORE_FILE); } catch (_) {} };
@@ -860,9 +1072,15 @@ async function connect() {
   sock.ev.on('chats.set', saveStore);
   sock.ev.on('chats.upsert', saveStore);
   sock.ev.on('chats.update', saveStore);
+  activeSock.ev.on('messages.upsert', saveStore);
+  activeSock.ev.on('messaging-history.set', saveStore);
+  activeSock.ev.on('chats.set', saveStore);
+  activeSock.ev.on('chats.upsert', saveStore);
+  activeSock.ev.on('chats.update', saveStore);
 
   // ── Passive label events (fire if WA sends them — not guaranteed) ──────────
   sock.ev.on('labels.upsert', (labels) => {
+  activeSock.ev.on('labels.upsert', (labels) => {
     for (const l of (Array.isArray(labels) ? labels : [labels])) {
       if (l?.id) labelsStore[l.id] = l;
     }
@@ -872,11 +1090,13 @@ async function connect() {
   });
 
   sock.ev.on('labels.edit', (l) => {
+  activeSock.ev.on('labels.edit', (l) => {
     if (l?.id) { labelsStore[l.id] = l; saveLabelCache(); }
   });
 
   // ── Track label-chat associations via label events ─────────────────────────
   sock.ev.on('labels.association', (data) => {
+  activeSock.ev.on('labels.association', (data) => {
     const updates = Array.isArray(data) ? data : [data];
     let changed = false;
     for (const u of updates) {
@@ -884,6 +1104,7 @@ async function connect() {
       const action = u?.type; // 'add' or 'remove'
       if (!a?.chatId || !a?.labelId) continue;
       
+
       const labelIdStr = String(a.labelId);
       const cleanPhone = a.chatId.split('@')[0].replace(/\D/g, '');
 
@@ -946,12 +1167,18 @@ async function connect() {
   sock.ev.on('chats.update',  (chats) => extractChatLabels(chats));
   sock.ev.on('chats.set',     ({ chats } = {}) => extractChatLabels(chats));
   sock.ev.on('messaging-history.set', ({ chats } = {}) => extractChatLabels(chats));
+  activeSock.ev.on('chats.upsert',  (chats) => extractChatLabels(chats));
+  activeSock.ev.on('chats.update',  (chats) => extractChatLabels(chats));
+  activeSock.ev.on('chats.set',     ({ chats } = {}) => extractChatLabels(chats));
+  activeSock.ev.on('messaging-history.set', ({ chats } = {}) => extractChatLabels(chats));
 
   // Deduplication cache for Baileys message events
   const processedMessageIds = new Set();
 
   // ── Notify admin when a وزارة الصحة labeled chat sends a message ──────────
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  activeSock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (myGen !== sockGeneration) return;
     if (type !== 'notify' && type !== 'append') return;
 
     for (const msg of messages) {
@@ -973,6 +1200,7 @@ async function connect() {
       if (!sender || sender.endsWith('@g.us')) continue;
 
       const { phone: senderPhone, jid: resolvedJid } = await getCleanPhoneAndJid(sender, msg, sock);
+      const { phone: senderPhone, jid: resolvedJid } = await getCleanPhoneAndJid(sender, msg, activeSock);
       const pushName    = msg.pushName || '';
 
       const msgText     = getMessageText(msg) || '';
@@ -986,9 +1214,11 @@ async function connect() {
       const isMOHLabel    = mohLabelId && knownLabels.includes(String(mohLabelId));
       const isMOHNumber   = MOH_NUMBERS.some(num => phoneNumbersMatch(senderPhone, num)) || dynamicMOHNumbers.has(senderPhone);
       
+
       const complaints = loadComplaintsCache();
       const hasActiveComplaint = complaints.some(c => phoneNumbersMatch(c.phone || c.senderPhone || '', senderPhone) && c.status === 'OPEN');
       
+
       // ── STRICT GATE: Only process messages from configured MOH numbers ──────
       // Gemini AI is NEVER invoked for any number not in MOH_NUMBERS or MOH label.
       // This is the primary defence against exceeding Gemini API rate limits.
@@ -1025,11 +1255,14 @@ async function connect() {
 
       // Run state machine complaints tracker pipeline
       await processMOHMessagePipeline(msg, sock);
+      await processMOHMessagePipeline(msg, activeSock);
 
       // Simulate reading the message (anti-ban read receipt simulation — MOH only)
       if (SIMULATE_READ_RECEIPTS && sock && !msg.key.fromMe) {
+      if (SIMULATE_READ_RECEIPTS && !msg.key.fromMe) {
         try {
           await sock.readMessages([msg.key]);
+          await activeSock.readMessages([msg.key]);
           logEvent(`🔵 Marked MOH message read from +${senderPhone}`, 'info');
         } catch (readErr) {
           // Ignore read errors
@@ -1041,6 +1274,8 @@ async function connect() {
 
   // ── Connection lifecycle ───────────────────────────────────────────────────
   sock.ev.on('connection.update', async (update) => {
+  activeSock.ev.on('connection.update', async (update) => {
+    if (myGen !== sockGeneration) return;
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
@@ -1059,6 +1294,7 @@ async function connect() {
       currentPairingCode = null;
       badSessionRetries = 0;  // Reset counter on successful connection
       console.log('\n✅ WhatsApp connected!');
+      logEvent('✅ WhatsApp connected!', 'info');
 
       if (LEADS_LABEL_ID) {
         console.log(`🏷️  Leads label:  "${LEADS_LABEL}" → ID: ${LEADS_LABEL_ID}`);
@@ -1085,23 +1321,58 @@ async function connect() {
       isReady  = false;
       qrString = null;
       const code   = lastDisconnect?.error?.output?.statusCode;
+      const err    = lastDisconnect?.error;
+      const code   = err?.output?.statusCode;
+      const msg    = err?.message || '';
       const reason = Object.entries(DisconnectReason).find(([, v]) => v === code)?.[0] || code;
       console.log(`\n⚠️  Disconnected: ${reason} (${code})`);
       
+      const detail = msg ? ` — ${msg}` : '';
+      logEvent(`⚠️ Disconnected: ${reason} (${code})${detail}`, 'warn');
+
       const isLoggedOut = code === DisconnectReason.loggedOut || code === 401;
       const isBadSession = code === DisconnectReason.badSession || code === 500;
       
       if (isLoggedOut || isBadSession) {
+      const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
+
+      if (isLoggedOut) {
         badSessionRetries++;
         if (badSessionRetries > 3) {
+          logEvent(`🛑 Logged out (${code}) ${badSessionRetries} times. Stopping auto-reconnect. Use Reset Session button to relink.`, 'error');
+          return;
+        }
+        logEvent(`❌ Session logged out (${reason} ${code}). Attempt ${badSessionRetries}/3 — Clearing auth and generating fresh QR...`, 'warn');
+        clearAuthSession();
+        scheduleReconnect(2000);
+        return;
+      }
+
+      if (isBadSession) {
+        // Do NOT wipe auth_info_baileys/ on a single 500 — stream errors can be transient.
+        badSessionRetries++;
+        if (badSessionRetries < 3) {
+          logEvent(`⚠️ Transient badSession (${code}) ${badSessionRetries}/3 — reconnecting without clearing session...`, 'warn');
+          scheduleReconnect(3000);
+          return;
+        }
+        if (badSessionRetries > 5) {
           logEvent(`🛑 Too many badSession retries (${badSessionRetries}). Stopping auto-reconnect. Use Reset Session button to try again.`, 'error');
           console.log('🛑 Too many badSession retries. Stopping. Use the Reset Session button in the dashboard.');
           return;
         }
         logEvent(`❌ Session invalid/corrupted (${reason} ${code}). Attempt ${badSessionRetries}/3 — Resetting session and generating fresh QR...`, 'warn');
         console.log(`❌ Session invalid (${reason} ${code}). Attempt ${badSessionRetries}/3 — Resetting session folder...`);
+        logEvent(`❌ Persistent badSession (${reason} ${code}) attempt ${badSessionRetries} — Clearing auth and generating fresh QR...`, 'warn');
         clearAuthSession();
         setTimeout(() => connect(), 2000);
+        scheduleReconnect(2000);
+        return;
+      }
+
+      if (isReplaced) {
+        logEvent('⚠️ Connection replaced (440) — another instance may be using the same WhatsApp session! Retrying in 10s...', 'warn');
+        scheduleReconnect(10000);
         return;
       }
 
@@ -1110,6 +1381,7 @@ async function connect() {
       const d = isRestart ? 500 : (code === 405 ? 10000 : 3000);
       console.log(`🔄 Reconnecting in ${d / 1000}s...\n`);
       setTimeout(() => connect(), d);
+      scheduleReconnect(d);
     }
   });
 }
@@ -1359,11 +1631,13 @@ async function aiDeepScanMOHConversations() {
 
 // ─── Graceful Shutdown ────────────────────────────────────────────────────────
 async function disconnectGracefully() {
+  cancelReconnect();
   if (sock) {
     logEvent('🔌 Closing WhatsApp socket connection gracefully...', 'info');
     try {
       sock.ev.removeAllListeners('connection.update');
       sock.end(undefined);
+      cleanupSocket();
       await new Promise(r => setTimeout(r, 600));
     } catch (err) {
       console.error('Error closing WhatsApp socket:', err.message);
