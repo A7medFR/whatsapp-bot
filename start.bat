@@ -54,7 +54,6 @@ if not exist "node_modules" (
     echo.
 )
 
-echo  [2/2] Starting bot on http://localhost:8005
 echo  [2/2] Starting bot on http://localhost:3001
 echo.
 echo  ==========================================
